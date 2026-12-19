@@ -1966,3 +1966,415 @@ void ggml_gemm_q8_0_4x8_q8_0(int                        n,
     ggml_gemm_q8_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 #endif
 }
+
+void ggml_gemv_q6_K_8x8_q8_K(int                        n,
+                             float * GGML_RESTRICT      s,
+                             size_t                     bs,
+                             const void * GGML_RESTRICT vx,
+                             const void * GGML_RESTRICT vy,
+                             int                        nr,
+                             int                        nc) {
+    const int qk                = QK_K;
+    const int nb                = n / qk;
+    const int ncols_interleaved = 8;
+
+    assert(nr == 1);
+    assert(n % qk == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+#if defined(__loongarch_asx)
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q6_Kx8 * b_ptr = (const block_q6_Kx8 *) vx + (size_t) x * nb;
+        __m256               sumf  = (__m256) __lasx_xvldi(0);
+        for (int l = 0; l < nb; l++) {
+            const uint8_t * pf = (const uint8_t *) (b_ptr + l + 2);
+            __builtin_prefetch(pf, 0, 0);
+            __builtin_prefetch(pf + 64, 0, 0);
+            __builtin_prefetch(pf + 128, 0, 0);
+
+            __m256i total = __lasx_xvldi(0);
+            for (int half = 0; half < 2; half++) {
+                const uint8_t * ql_half     = b_ptr[l].ql + half * 512;
+                const uint8_t * qh_half     = b_ptr[l].qh + half * 256;
+                const int8_t *  scales_half = b_ptr[l].scales + half * 64;
+                const int8_t *  a_half      = a_ptr[l].qs + half * 128;
+
+                // Four products of [0..63] and [-127..127] fit in int16; subtract 32*bsums once per block.
+                for (int sb = 0; sb < 4; sb++) {
+                    const int       ql_off = sb * 128;
+                    const int       qh_off = ql_off & 255;
+                    const uint8_t * pf_sb  = pf + 144 + (half * 4 + sb) * 192;
+                    __builtin_prefetch(pf_sb, 0, 0);
+                    __builtin_prefetch(pf_sb + 64, 0, 0);
+                    __builtin_prefetch(pf_sb + 128, 0, 0);
+
+                    const __m256i a_l0 = __lasx_xvldrepl_d(a_half + sb * 16, 0);
+                    const __m256i a_h0 = __lasx_xvldrepl_d(a_half + sb * 16, 64);
+                    const __m256i ql0  = __lasx_xvld(ql_half + ql_off, 0);
+                    const __m256i ql1  = __lasx_xvld(ql_half + ql_off, 32);
+                    __m256i       qh0  = __lasx_xvld(qh_half + qh_off, 0);
+                    __m256i       qh1  = __lasx_xvld(qh_half + qh_off, 32);
+                    if (sb >= 2) {
+                        qh0 = __lasx_xvsrli_b(qh0, 2);
+                        qh1 = __lasx_xvsrli_b(qh1, 2);
+                    }
+                    const __m256i q0_l =
+                        __lasx_xvor_v(__lasx_xvandi_b(ql0, 0x0f), __lasx_xvandi_b(__lasx_xvslli_b(qh0, 4), 0x30));
+                    const __m256i q1_l =
+                        __lasx_xvor_v(__lasx_xvandi_b(ql1, 0x0f), __lasx_xvandi_b(__lasx_xvslli_b(qh1, 4), 0x30));
+                    const __m256i q0_h = __lasx_xvor_v(__lasx_xvsrli_b(ql0, 4), __lasx_xvandi_b(qh0, 0x30));
+                    const __m256i q1_h = __lasx_xvor_v(__lasx_xvsrli_b(ql1, 4), __lasx_xvandi_b(qh1, 0x30));
+
+                    __m256i sum_l0 = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0_l, a_l0), q0_l, a_l0);
+                    __m256i sum_l1 = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q1_l, a_l0), q1_l, a_l0);
+                    __m256i sum_h0 = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0_h, a_h0), q0_h, a_h0);
+                    __m256i sum_h1 = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q1_h, a_h0), q1_h, a_h0);
+
+                    const __m256i a_l1 = __lasx_xvldrepl_d(a_half + sb * 16, 8);
+                    const __m256i a_h1 = __lasx_xvldrepl_d(a_half + sb * 16, 72);
+                    const __m256i ql2  = __lasx_xvld(ql_half + ql_off, 64);
+                    const __m256i ql3  = __lasx_xvld(ql_half + ql_off, 96);
+                    __m256i       qh2  = __lasx_xvld(qh_half + qh_off, 64);
+                    __m256i       qh3  = __lasx_xvld(qh_half + qh_off, 96);
+                    if (sb >= 2) {
+                        qh2 = __lasx_xvsrli_b(qh2, 2);
+                        qh3 = __lasx_xvsrli_b(qh3, 2);
+                    }
+                    const __m256i q2_l =
+                        __lasx_xvor_v(__lasx_xvandi_b(ql2, 0x0f), __lasx_xvandi_b(__lasx_xvslli_b(qh2, 4), 0x30));
+                    const __m256i q3_l =
+                        __lasx_xvor_v(__lasx_xvandi_b(ql3, 0x0f), __lasx_xvandi_b(__lasx_xvslli_b(qh3, 4), 0x30));
+                    const __m256i q2_h = __lasx_xvor_v(__lasx_xvsrli_b(ql2, 4), __lasx_xvandi_b(qh2, 0x30));
+                    const __m256i q3_h = __lasx_xvor_v(__lasx_xvsrli_b(ql3, 4), __lasx_xvandi_b(qh3, 0x30));
+
+                    sum_l0 = __lasx_xvmaddwev_h_b(sum_l0, q2_l, a_l1);
+                    sum_l0 = __lasx_xvmaddwod_h_b(sum_l0, q2_l, a_l1);
+                    sum_l1 = __lasx_xvmaddwev_h_b(sum_l1, q3_l, a_l1);
+                    sum_l1 = __lasx_xvmaddwod_h_b(sum_l1, q3_l, a_l1);
+                    sum_h0 = __lasx_xvmaddwev_h_b(sum_h0, q2_h, a_h1);
+                    sum_h0 = __lasx_xvmaddwod_h_b(sum_h0, q2_h, a_h1);
+                    sum_h1 = __lasx_xvmaddwev_h_b(sum_h1, q3_h, a_h1);
+                    sum_h1 = __lasx_xvmaddwod_h_b(sum_h1, q3_h, a_h1);
+
+                    sum_l0 = __lasx_xvhaddw_w_h(sum_l0, sum_l0);
+                    sum_l1 = __lasx_xvhaddw_w_h(sum_l1, sum_l1);
+                    sum_h0 = __lasx_xvhaddw_w_h(sum_h0, sum_h0);
+                    sum_h1 = __lasx_xvhaddw_w_h(sum_h1, sum_h1);
+                    const __m256i dot_l =
+                        __lasx_xvadd_w(__lasx_xvpickev_w(sum_l1, sum_l0), __lasx_xvpickod_w(sum_l1, sum_l0));
+                    const __m256i dot_h =
+                        __lasx_xvadd_w(__lasx_xvpickev_w(sum_h1, sum_h0), __lasx_xvpickod_w(sum_h1, sum_h0));
+                    const __m256i sc_l =
+                        __lasx_xvpermi_d(__lasx_vext2xv_w_b(__lasx_xvldrepl_d(scales_half + sb * 8, 0)), 0xd8);
+                    const __m256i sc_h =
+                        __lasx_xvpermi_d(__lasx_vext2xv_w_b(__lasx_xvldrepl_d(scales_half + (sb + 4) * 8, 0)), 0xd8);
+                    total = __lasx_xvmadd_w(total, dot_l, sc_l);
+                    total = __lasx_xvmadd_w(total, dot_h, sc_h);
+                }
+            }
+            __m256i bias = __lasx_xvldi(0);
+            for (int sb = 0; sb < 16; sb += 2) {
+                const __m256i s0   = __lasx_xvldrepl_d(b_ptr[l].scales + sb * 8, 0);
+                const __m256i s1   = __lasx_xvldrepl_d(b_ptr[l].scales + sb * 8, 8);
+                const __m256i sc   = __lasx_vext2xv_h_b(__lasx_xvilvl_b(s1, s0));
+                const __m256i bsum = __lasx_xvldrepl_w(a_ptr[l].bsums + sb, 0);
+                bias               = __lasx_xvmaddwev_w_h(bias, sc, bsum);
+                bias               = __lasx_xvmaddwod_w_h(bias, sc, bsum);
+            }
+            const __m256i dot_i = __lasx_xvsub_w(__lasx_xvpermi_d(total, 0xd8), __lasx_xvslli_w(bias, 5));
+            const __m256  a_d   = (__m256) __lasx_xvldrepl_w(&a_ptr[l].d, 0);
+            const __m256  b_d   = __lasx_xvfcvtl_s_h(__lasx_xvpermi_d(__lasx_xvld(b_ptr[l].d, 0), 0x10));
+            sumf                = __lasx_xvfmadd_s(__lasx_xvffint_s_w(dot_i), __lasx_xvfmul_s(a_d, b_d), sumf);
+        }
+        __lasx_xvst((__m256i) sumf, s + x * ncols_interleaved, 0);
+    }
+#else
+    UNUSED(nb);
+    ggml_gemv_q6_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_q6_K_8x8_q8_K(int                        n,
+                             float * GGML_RESTRICT      s,
+                             size_t                     bs,
+                             const void * GGML_RESTRICT vx,
+                             const void * GGML_RESTRICT vy,
+                             int                        nr,
+                             int                        nc) {
+    const int qk                = QK_K;
+    const int nb                = n / qk;
+    const int ncols_interleaved = 8;
+
+    assert(n % qk == 0);
+    assert(nr % 4 == 0);
+    assert(nc % ncols_interleaved == 0);
+
+#if defined(__loongarch_asx)
+    const __m256i v32 = __lasx_xvreplgr2vr_b(32);
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptr = (const block_q8_Kx4 *) vy + (size_t) y * nb;
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_q6_Kx8 * b_ptr = (const block_q6_Kx8 *) vx + (size_t) x * nb;
+            __m256               sumf0 = (__m256) __lasx_xvldi(0);
+            __m256               sumf1 = (__m256) __lasx_xvldi(0);
+            __m256               sumf2 = (__m256) __lasx_xvldi(0);
+            __m256               sumf3 = (__m256) __lasx_xvldi(0);
+            for (int l = 0; l < nb; l++) {
+                __m256i total0_0 = __lasx_xvldi(0);
+                __m256i total0_1 = __lasx_xvldi(0);
+                __m256i total0_2 = __lasx_xvldi(0);
+                __m256i total0_3 = __lasx_xvldi(0);
+
+                // Separate column-group passes keep live vector count within 32 registers.
+                for (int half = 0; half < 2; half++) {
+                    const uint8_t * ql_half     = b_ptr[l].ql + half * 512;
+                    const uint8_t * qh_half     = b_ptr[l].qh + half * 256;
+                    const int8_t *  scales_half = b_ptr[l].scales + half * 64;
+                    const int8_t *  a_half      = a_ptr[l].qs + half * 512;
+
+                    for (int sb = 0; sb < 4; sb++) {
+                        const int      ql_off = sb * 128;
+                        const int      qh_off = ql_off & 255;
+                        const int8_t * a_l    = a_half + sb * 64;
+                        const int8_t * a_h    = a_l + 256;
+
+                        __m256i sum0, sum1, sum2, sum3;
+                        {
+                            const __m256i ql0 = __lasx_xvld(ql_half + ql_off, 0);
+                            __m256i       qh0 = __lasx_xvld(qh_half + qh_off, 0);
+                            if (sb >= 2) {
+                                qh0 = __lasx_xvsrli_b(qh0, 2);
+                            }
+                            const __m256i q0 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvandi_b(ql0, 0x0f),
+                                                             __lasx_xvandi_b(__lasx_xvslli_b(qh0, 4), 0x30)),
+                                               v32);
+                            const __m256i a0_0 = __lasx_xvldrepl_d(a_l, 0);
+                            const __m256i a0_1 = __lasx_xvldrepl_d(a_l, 8);
+                            const __m256i a0_2 = __lasx_xvldrepl_d(a_l, 16);
+                            const __m256i a0_3 = __lasx_xvldrepl_d(a_l, 24);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_0), q0, a0_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_1), q0, a0_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_2), q0, a0_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_3), q0, a0_3);
+
+                            const __m256i ql1 = __lasx_xvld(ql_half + ql_off, 64);
+                            __m256i       qh1 = __lasx_xvld(qh_half + qh_off, 64);
+                            if (sb >= 2) {
+                                qh1 = __lasx_xvsrli_b(qh1, 2);
+                            }
+                            const __m256i q1 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvandi_b(ql1, 0x0f),
+                                                             __lasx_xvandi_b(__lasx_xvslli_b(qh1, 4), 0x30)),
+                                               v32);
+                            const __m256i a1_0 = __lasx_xvldrepl_d(a_l, 32);
+                            const __m256i a1_1 = __lasx_xvldrepl_d(a_l, 40);
+                            const __m256i a1_2 = __lasx_xvldrepl_d(a_l, 48);
+                            const __m256i a1_3 = __lasx_xvldrepl_d(a_l, 56);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum0, q1, a1_0), q1, a1_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum1, q1, a1_1), q1, a1_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum2, q1, a1_2), q1, a1_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum3, q1, a1_3), q1, a1_3);
+
+                            const __m256i sc = __lasx_vext2xv_w_b(__lasx_xvldrepl_d(scales_half + sb * 8, 0));
+                            const __m256i sc_0 =
+                                __lasx_xvpermi_q(__lasx_xvilvl_w(sc, sc), __lasx_xvilvh_w(sc, sc), 0x02);
+                            total0_0 = __lasx_xvmadd_w(total0_0, __lasx_xvhaddw_w_h(sum0, sum0), sc_0);
+                            total0_1 = __lasx_xvmadd_w(total0_1, __lasx_xvhaddw_w_h(sum1, sum1), sc_0);
+                            total0_2 = __lasx_xvmadd_w(total0_2, __lasx_xvhaddw_w_h(sum2, sum2), sc_0);
+                            total0_3 = __lasx_xvmadd_w(total0_3, __lasx_xvhaddw_w_h(sum3, sum3), sc_0);
+                        }
+                        {
+                            const __m256i ql0 = __lasx_xvld(ql_half + ql_off, 0);
+                            __m256i       qh0 = __lasx_xvld(qh_half + qh_off, 0);
+                            if (sb >= 2) {
+                                qh0 = __lasx_xvsrli_b(qh0, 2);
+                            }
+                            const __m256i q0 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvsrli_b(ql0, 4), __lasx_xvandi_b(qh0, 0x30)), v32);
+                            const __m256i a0_0 = __lasx_xvldrepl_d(a_h, 0);
+                            const __m256i a0_1 = __lasx_xvldrepl_d(a_h, 8);
+                            const __m256i a0_2 = __lasx_xvldrepl_d(a_h, 16);
+                            const __m256i a0_3 = __lasx_xvldrepl_d(a_h, 24);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_0), q0, a0_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_1), q0, a0_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_2), q0, a0_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_3), q0, a0_3);
+
+                            const __m256i ql1 = __lasx_xvld(ql_half + ql_off, 64);
+                            __m256i       qh1 = __lasx_xvld(qh_half + qh_off, 64);
+                            if (sb >= 2) {
+                                qh1 = __lasx_xvsrli_b(qh1, 2);
+                            }
+                            const __m256i q1 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvsrli_b(ql1, 4), __lasx_xvandi_b(qh1, 0x30)), v32);
+                            const __m256i a1_0 = __lasx_xvldrepl_d(a_h, 32);
+                            const __m256i a1_1 = __lasx_xvldrepl_d(a_h, 40);
+                            const __m256i a1_2 = __lasx_xvldrepl_d(a_h, 48);
+                            const __m256i a1_3 = __lasx_xvldrepl_d(a_h, 56);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum0, q1, a1_0), q1, a1_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum1, q1, a1_1), q1, a1_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum2, q1, a1_2), q1, a1_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum3, q1, a1_3), q1, a1_3);
+
+                            const __m256i sch = __lasx_vext2xv_w_b(__lasx_xvldrepl_d(scales_half + (sb + 4) * 8, 0));
+                            const __m256i sch0 =
+                                __lasx_xvpermi_q(__lasx_xvilvl_w(sch, sch), __lasx_xvilvh_w(sch, sch), 0x02);
+                            total0_0 = __lasx_xvmadd_w(total0_0, __lasx_xvhaddw_w_h(sum0, sum0), sch0);
+                            total0_1 = __lasx_xvmadd_w(total0_1, __lasx_xvhaddw_w_h(sum1, sum1), sch0);
+                            total0_2 = __lasx_xvmadd_w(total0_2, __lasx_xvhaddw_w_h(sum2, sum2), sch0);
+                            total0_3 = __lasx_xvmadd_w(total0_3, __lasx_xvhaddw_w_h(sum3, sum3), sch0);
+                        }
+                    }
+                }
+
+                __m256i total1_0 = __lasx_xvldi(0);
+                __m256i total1_1 = __lasx_xvldi(0);
+                __m256i total1_2 = __lasx_xvldi(0);
+                __m256i total1_3 = __lasx_xvldi(0);
+                for (int half = 0; half < 2; half++) {
+                    const uint8_t * ql_half     = b_ptr[l].ql + half * 512;
+                    const uint8_t * qh_half     = b_ptr[l].qh + half * 256;
+                    const int8_t *  scales_half = b_ptr[l].scales + half * 64;
+                    const int8_t *  a_half      = a_ptr[l].qs + half * 512;
+
+                    for (int sb = 0; sb < 4; sb++) {
+                        const int      ql_off = sb * 128;
+                        const int      qh_off = ql_off & 255;
+                        const int8_t * a_l    = a_half + sb * 64;
+                        const int8_t * a_h    = a_l + 256;
+
+                        __m256i sum0, sum1, sum2, sum3;
+                        {
+                            const __m256i ql0 = __lasx_xvld(ql_half + ql_off, 32);
+                            __m256i       qh0 = __lasx_xvld(qh_half + qh_off, 32);
+                            if (sb >= 2) {
+                                qh0 = __lasx_xvsrli_b(qh0, 2);
+                            }
+                            const __m256i q0 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvandi_b(ql0, 0x0f),
+                                                             __lasx_xvandi_b(__lasx_xvslli_b(qh0, 4), 0x30)),
+                                               v32);
+                            const __m256i a0_0 = __lasx_xvldrepl_d(a_l, 0);
+                            const __m256i a0_1 = __lasx_xvldrepl_d(a_l, 8);
+                            const __m256i a0_2 = __lasx_xvldrepl_d(a_l, 16);
+                            const __m256i a0_3 = __lasx_xvldrepl_d(a_l, 24);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_0), q0, a0_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_1), q0, a0_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_2), q0, a0_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_3), q0, a0_3);
+
+                            const __m256i ql1 = __lasx_xvld(ql_half + ql_off, 96);
+                            __m256i       qh1 = __lasx_xvld(qh_half + qh_off, 96);
+                            if (sb >= 2) {
+                                qh1 = __lasx_xvsrli_b(qh1, 2);
+                            }
+                            const __m256i q1 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvandi_b(ql1, 0x0f),
+                                                             __lasx_xvandi_b(__lasx_xvslli_b(qh1, 4), 0x30)),
+                                               v32);
+                            const __m256i a1_0 = __lasx_xvldrepl_d(a_l, 32);
+                            const __m256i a1_1 = __lasx_xvldrepl_d(a_l, 40);
+                            const __m256i a1_2 = __lasx_xvldrepl_d(a_l, 48);
+                            const __m256i a1_3 = __lasx_xvldrepl_d(a_l, 56);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum0, q1, a1_0), q1, a1_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum1, q1, a1_1), q1, a1_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum2, q1, a1_2), q1, a1_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum3, q1, a1_3), q1, a1_3);
+
+                            const __m256i sc = __lasx_vext2xv_w_b(__lasx_xvldrepl_d(scales_half + sb * 8, 0));
+                            const __m256i sc_1 =
+                                __lasx_xvpermi_q(__lasx_xvilvl_w(sc, sc), __lasx_xvilvh_w(sc, sc), 0x13);
+                            total1_0 = __lasx_xvmadd_w(total1_0, __lasx_xvhaddw_w_h(sum0, sum0), sc_1);
+                            total1_1 = __lasx_xvmadd_w(total1_1, __lasx_xvhaddw_w_h(sum1, sum1), sc_1);
+                            total1_2 = __lasx_xvmadd_w(total1_2, __lasx_xvhaddw_w_h(sum2, sum2), sc_1);
+                            total1_3 = __lasx_xvmadd_w(total1_3, __lasx_xvhaddw_w_h(sum3, sum3), sc_1);
+                        }
+                        {
+                            const __m256i ql0 = __lasx_xvld(ql_half + ql_off, 32);
+                            __m256i       qh0 = __lasx_xvld(qh_half + qh_off, 32);
+                            if (sb >= 2) {
+                                qh0 = __lasx_xvsrli_b(qh0, 2);
+                            }
+                            const __m256i q0 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvsrli_b(ql0, 4), __lasx_xvandi_b(qh0, 0x30)), v32);
+                            const __m256i a0_0 = __lasx_xvldrepl_d(a_h, 0);
+                            const __m256i a0_1 = __lasx_xvldrepl_d(a_h, 8);
+                            const __m256i a0_2 = __lasx_xvldrepl_d(a_h, 16);
+                            const __m256i a0_3 = __lasx_xvldrepl_d(a_h, 24);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_0), q0, a0_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_1), q0, a0_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_2), q0, a0_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmulwev_h_b(q0, a0_3), q0, a0_3);
+
+                            const __m256i ql1 = __lasx_xvld(ql_half + ql_off, 96);
+                            __m256i       qh1 = __lasx_xvld(qh_half + qh_off, 96);
+                            if (sb >= 2) {
+                                qh1 = __lasx_xvsrli_b(qh1, 2);
+                            }
+                            const __m256i q1 =
+                                __lasx_xvsub_b(__lasx_xvor_v(__lasx_xvsrli_b(ql1, 4), __lasx_xvandi_b(qh1, 0x30)), v32);
+                            const __m256i a1_0 = __lasx_xvldrepl_d(a_h, 32);
+                            const __m256i a1_1 = __lasx_xvldrepl_d(a_h, 40);
+                            const __m256i a1_2 = __lasx_xvldrepl_d(a_h, 48);
+                            const __m256i a1_3 = __lasx_xvldrepl_d(a_h, 56);
+                            sum0               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum0, q1, a1_0), q1, a1_0);
+                            sum1               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum1, q1, a1_1), q1, a1_1);
+                            sum2               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum2, q1, a1_2), q1, a1_2);
+                            sum3               = __lasx_xvmaddwod_h_b(__lasx_xvmaddwev_h_b(sum3, q1, a1_3), q1, a1_3);
+
+                            const __m256i sch = __lasx_vext2xv_w_b(__lasx_xvldrepl_d(scales_half + (sb + 4) * 8, 0));
+                            const __m256i sch1 =
+                                __lasx_xvpermi_q(__lasx_xvilvl_w(sch, sch), __lasx_xvilvh_w(sch, sch), 0x13);
+                            total1_0 = __lasx_xvmadd_w(total1_0, __lasx_xvhaddw_w_h(sum0, sum0), sch1);
+                            total1_1 = __lasx_xvmadd_w(total1_1, __lasx_xvhaddw_w_h(sum1, sum1), sch1);
+                            total1_2 = __lasx_xvmadd_w(total1_2, __lasx_xvhaddw_w_h(sum2, sum2), sch1);
+                            total1_3 = __lasx_xvmadd_w(total1_3, __lasx_xvhaddw_w_h(sum3, sum3), sch1);
+                        }
+                    }
+                }
+                const __m256 b_d = __lasx_xvfcvtl_s_h(__lasx_xvpermi_d(__lasx_xvld(b_ptr[l].d, 0), 0x10));
+                {
+                    const __m256  a_d = (__m256) __lasx_xvldrepl_w(a_ptr[l].d + 0, 0);
+                    const __m256i dot = __lasx_xvpermi_d(
+                        __lasx_xvadd_w(__lasx_xvpickev_w(total1_0, total0_0), __lasx_xvpickod_w(total1_0, total0_0)),
+                        0xd8);
+                    sumf0 = __lasx_xvfmadd_s(__lasx_xvffint_s_w(dot), __lasx_xvfmul_s(a_d, b_d), sumf0);
+                }
+                {
+                    const __m256  a_d = (__m256) __lasx_xvldrepl_w(a_ptr[l].d + 1, 0);
+                    const __m256i dot = __lasx_xvpermi_d(
+                        __lasx_xvadd_w(__lasx_xvpickev_w(total1_1, total0_1), __lasx_xvpickod_w(total1_1, total0_1)),
+                        0xd8);
+                    sumf1 = __lasx_xvfmadd_s(__lasx_xvffint_s_w(dot), __lasx_xvfmul_s(a_d, b_d), sumf1);
+                }
+                {
+                    const __m256  a_d = (__m256) __lasx_xvldrepl_w(a_ptr[l].d + 2, 0);
+                    const __m256i dot = __lasx_xvpermi_d(
+                        __lasx_xvadd_w(__lasx_xvpickev_w(total1_2, total0_2), __lasx_xvpickod_w(total1_2, total0_2)),
+                        0xd8);
+                    sumf2 = __lasx_xvfmadd_s(__lasx_xvffint_s_w(dot), __lasx_xvfmul_s(a_d, b_d), sumf2);
+                }
+                {
+                    const __m256  a_d = (__m256) __lasx_xvldrepl_w(a_ptr[l].d + 3, 0);
+                    const __m256i dot = __lasx_xvpermi_d(
+                        __lasx_xvadd_w(__lasx_xvpickev_w(total1_3, total0_3), __lasx_xvpickod_w(total1_3, total0_3)),
+                        0xd8);
+                    sumf3 = __lasx_xvfmadd_s(__lasx_xvffint_s_w(dot), __lasx_xvfmul_s(a_d, b_d), sumf3);
+                }
+            }
+            __lasx_xvst((__m256i) sumf0, s + (size_t) (y * 4 + 0) * bs + x * ncols_interleaved, 0);
+            __lasx_xvst((__m256i) sumf1, s + (size_t) (y * 4 + 1) * bs + x * ncols_interleaved, 0);
+            __lasx_xvst((__m256i) sumf2, s + (size_t) (y * 4 + 2) * bs + x * ncols_interleaved, 0);
+            __lasx_xvst((__m256i) sumf3, s + (size_t) (y * 4 + 3) * bs + x * ncols_interleaved, 0);
+        }
+    }
+#else
+    UNUSED(nb);
+    ggml_gemm_q6_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}

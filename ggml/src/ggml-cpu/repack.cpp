@@ -5359,12 +5359,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
             #endif
         }
-#if defined(__loongarch__)
     } else if (cur->type == GGML_TYPE_Q4_1) {
         if (ggml_cpu_has_lasx() && cur->ne[1] % 8 == 0) {
             return &q4_1_8x8_q8_1;
         }
-#endif
     } else if (cur->type == GGML_TYPE_Q4_K) {
         if (ggml_cpu_has_avx2() || ggml_cpu_has_lasx()) {
             if (cur->ne[1] % 8 == 0) {
@@ -5421,7 +5419,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
-        if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
+        if ((ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) || ggml_cpu_has_lasx()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q6_K_8x8_q8_K;
             }
@@ -5431,12 +5429,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &q6_K_8x4_q8_K;
             }
         }
-#if defined(__loongarch__)
     } else if (cur->type == GGML_TYPE_IQ4_XS) {
         if (ggml_cpu_has_lasx() && cur->ne[1] % 8 == 0) {
             return &iq4_xs_8x8_q8_K;
         }
-#endif
     } else if (cur->type == GGML_TYPE_IQ4_NL) {
         if (ggml_cpu_has_avx2() || ggml_cpu_has_lasx()) {
             if (cur->ne[1] % 8 == 0) {
@@ -5470,12 +5466,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &mxfp4_4x4_q8_0;
             }
         }
-#if defined(__loongarch__)
     } else if (cur->type == GGML_TYPE_NVFP4) {
         if (ggml_cpu_has_lasx() && cur->ne[1] % 8 == 0) {
             return &nvfp4_8x8_q8_0;
         }
-#endif
     } else if (cur->type == GGML_TYPE_Q8_0) {
         if ((ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) || ggml_cpu_has_lasx()) {
             if (cur->ne[1] % 4 == 0) {

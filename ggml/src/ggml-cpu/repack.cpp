@@ -5438,11 +5438,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         }
 #endif
     } else if (cur->type == GGML_TYPE_IQ4_NL) {
-#if defined(__loongarch__)
         if (ggml_cpu_has_avx2() || ggml_cpu_has_lasx()) {
-#else
-        if (ggml_cpu_has_avx2()) {
-#endif
             if (cur->ne[1] % 8 == 0) {
                 return &iq4_nl_8x8_q8_0;
             }
@@ -5464,11 +5460,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_MXFP4) {
-#if defined(__loongarch__)
         if (ggml_cpu_has_avx2() || ggml_cpu_has_lasx()) {
-#else
-        if (ggml_cpu_has_avx2()) {
-#endif
             if (cur->ne[1] % 8 == 0) {
                 return &mxfp4_8x8_q8_0;
             }
@@ -5485,7 +5477,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         }
 #endif
     } else if (cur->type == GGML_TYPE_Q8_0) {
-        if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
+        if ((ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) || ggml_cpu_has_lasx()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;
             }
